@@ -369,6 +369,9 @@ target = "compute"
 format = "gles2"
 ```
 
+Settings several shaders share go once in `[tool.pyshader.globals]`; each
+section starts from it and overrides what it sets itself.
+
 ## Decompiling
 
 `Spirv2PyShader` goes the other way: a SPIR-V fragment stage back to

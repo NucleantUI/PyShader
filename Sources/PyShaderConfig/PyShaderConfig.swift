@@ -8,6 +8,9 @@
 //
 //      site-packages = ".venv/lib/python3.13/site-packages"   # optional, for every section
 //
+//      [globals]                            # optional: what every section starts from
+//      target = "compute"
+//
 //      [clouds]
 //      source = "Shaders/clouds.py"
 //      output = "Resources/clouds.spv"      # optional: <section>.spv
@@ -26,6 +29,11 @@
 //  `position-matrices` (an array), `uv-varying`, `color-varying`,
 //  `content-sampler`, `position-size` (2, 3 or 4) and `attributes` (an array
 //  of `"name:kind"`, `--attribute`) are pyshaderc's flags of the same names.
+//
+//  `[globals]` takes any section key but `source` and `output`. A section's
+//  own key replaces the global one, an array included. A global that does
+//  not apply to a section's format (a gles2 key for spirv, `optimize` for
+//  gles2) is left out of that section.
 //
 //  Paths are relative to the folder the file is in. Only the TOML this needs
 //  is read: tables, and keys holding strings, booleans or arrays of strings.
@@ -76,6 +84,13 @@ struct PyShaderConfig: Equatable {
     ]
     /// Every gles2-only key.
     static let gles2Keys = gles2NameKeys + ["position-matrices", "single-file", "uv-top-down", "position-size", "attributes"]
+
+    /// Every key a section sets.
+    static let sectionKeys = ["source", "output", "target", "content", "content-top-down", "textures-top-down", "arguments", "optimize", "format"] + gles2Keys
+    /// The table every section starts from; not a shader.
+    static let globalsName = "globals"
+    /// The keys only a shader's own section sets.
+    static let shaderKeys = ["source", "output"]
 
     /// The file's name, at the root of the package.
     static let fileName = "pyshader.toml"
@@ -190,93 +205,99 @@ struct PyShaderConfig: Equatable {
         }
         let sitePackages = try string(top, "site-packages", in: "")
 
+        let globals = tables.first(where: { $0.name == Self.globalsName })?.keys ?? [:]
+        for (key, (_, line)) in globals {
+            if Self.shaderKeys.contains(key) {
+                throw ParseError(message: "[\(Self.globalsName)] `\(key)` is set in each shader's own section", line: line)
+            }
+            if !Self.sectionKeys.contains(key) {
+                throw ParseError(message: "[\(Self.globalsName)] unknown key `\(key)`", line: line)
+            }
+        }
+
         var sections: [Section] = []
-        for table in tables {
-            let owner = "[\(table.name)] "
-            for (key, (_, line)) in table.keys where !(["source", "output", "target", "content", "content-top-down", "textures-top-down", "arguments", "optimize", "format"] + Self.gles2Keys).contains(key) {
-                throw ParseError(message: "\(owner)unknown key `\(key)`", line: line)
+        for table in tables where table.name != Self.globalsName {
+            for (key, (_, line)) in table.keys where !Self.sectionKeys.contains(key) {
+                throw ParseError(message: "[\(table.name)] unknown key `\(key)`", line: line)
             }
-            guard let source = try string(table.keys, "source", in: owner) else {
-                throw ParseError(message: "\(owner)needs `source = \"path/to/shader.py\"`", line: table.line)
+            // The section's own keys over the global ones.
+            var keys = table.keys.merging(globals) { own, _ in own }
+            /// The table a key's value comes from, for messages: the section, or `globals`.
+            func owner(_ key: String? = nil) -> String {
+                if let key, table.keys[key] == nil { return "[\(Self.globalsName)] " }
+                return "[\(table.name)] "
             }
-            let target = try string(table.keys, "target", in: owner) ?? "fragment"
+            func bool(_ key: String) throws -> Bool {
+                guard let (value, line) = keys[key] else { return false }
+                guard case .bool(let b) = value else { throw ParseError(message: "\(owner(key))`\(key)` must be `true` or `false`", line: line) }
+                return b
+            }
+            guard let source = try string(keys, "source", in: owner()) else {
+                throw ParseError(message: "\(owner())needs `source = \"path/to/shader.py\"`", line: table.line)
+            }
+            let target = try string(keys, "target", in: owner("target")) ?? "fragment"
             guard Self.targets.contains(target) else {
-                throw ParseError(message: "\(owner)`target` is one of \(Self.targets.joined(separator: ", ")), not `\(target)`", line: table.keys["target"]!.1)
+                throw ParseError(message: "\(owner("target"))`target` is one of \(Self.targets.joined(separator: ", ")), not `\(target)`", line: keys["target"]!.1)
             }
-            var content = false
-            if let (value, line) = table.keys["content"] {
-                guard case .bool(let b) = value else { throw ParseError(message: "\(owner)`content` must be `true` or `false`", line: line) }
-                content = b
+            let format = try string(keys, "format", in: owner("format")) ?? "spirv"
+            guard Self.formats.contains(format) else {
+                throw ParseError(message: "\(owner("format"))`format` is one of \(Self.formats.joined(separator: ", ")), not `\(format)`", line: keys["format"]!.1)
             }
-            var contentIsTopDown = false
-            if let (value, line) = table.keys["content-top-down"] {
-                guard case .bool(let b) = value else { throw ParseError(message: "\(owner)`content-top-down` must be `true` or `false`", line: line) }
-                contentIsTopDown = b
+            // A global that does not apply to this section's format is not this section's.
+            for key in format == "gles2" ? ["optimize"] : Self.gles2Keys where table.keys[key] == nil {
+                keys[key] = nil
             }
-            var texturesAreTopDown = false
-            if let (value, line) = table.keys["textures-top-down"] {
-                guard case .bool(let b) = value else { throw ParseError(message: "\(owner)`textures-top-down` must be `true` or `false`", line: line) }
-                texturesAreTopDown = b
-            }
+            let content = try bool("content")
+            let contentIsTopDown = try bool("content-top-down")
+            let texturesAreTopDown = try bool("textures-top-down")
             var arguments: [String] = []
-            if let (value, line) = table.keys["arguments"] {
-                guard case .strings(let a) = value else { throw ParseError(message: "\(owner)`arguments` must be an array of `\"name:kind\"`", line: line) }
+            if let (value, line) = keys["arguments"] {
+                guard case .strings(let a) = value else { throw ParseError(message: "\(owner("arguments"))`arguments` must be an array of `\"name:kind\"`", line: line) }
                 for argument in a where argument.split(separator: ":").count != 2 {
-                    throw ParseError(message: "\(owner)argument `\(argument)` must be `\"name:kind\"`", line: line)
+                    throw ParseError(message: "\(owner("arguments"))argument `\(argument)` must be `\"name:kind\"`", line: line)
                 }
                 arguments = a
             }
             var optimize: [String] = []
-            if let (value, line) = table.keys["optimize"] {
-                guard case .strings(let flags) = value else { throw ParseError(message: "\(owner)`optimize` must be an array of spirv-opt flags, like `[\"-O\"]`", line: line) }
+            if let (value, line) = keys["optimize"] {
+                guard case .strings(let flags) = value else { throw ParseError(message: "\(owner("optimize"))`optimize` must be an array of spirv-opt flags, like `[\"-O\"]`", line: line) }
                 for flag in flags where !flag.hasPrefix("-") {
-                    throw ParseError(message: "\(owner)optimizer flag `\(flag)` must start with `-`, as spirv-opt spells it", line: line)
+                    throw ParseError(message: "\(owner("optimize"))optimizer flag `\(flag)` must start with `-`, as spirv-opt spells it", line: line)
                 }
                 optimize = flags
             }
-            let format = try string(table.keys, "format", in: owner) ?? "spirv"
-            guard Self.formats.contains(format) else {
-                throw ParseError(message: "\(owner)`format` is one of \(Self.formats.joined(separator: ", ")), not `\(format)`", line: table.keys["format"]!.1)
-            }
             if format == "gles2", !optimize.isEmpty {
-                throw ParseError(message: "\(owner)`optimize` runs spirv-opt, which does not apply to `format = \"gles2\"`", line: table.keys["optimize"]!.1)
+                throw ParseError(message: "\(owner("optimize"))`optimize` runs spirv-opt, which does not apply to `format = \"gles2\"`", line: keys["optimize"]!.1)
             }
-            if format != "gles2", let key = Self.gles2Keys.first(where: { table.keys[$0] != nil }) {
-                throw ParseError(message: "\(owner)`\(key)` applies to `format = \"gles2\"`", line: table.keys[key]!.1)
+            if format != "gles2", let key = Self.gles2Keys.first(where: { keys[$0] != nil }) {
+                throw ParseError(message: "\(owner(key))`\(key)` applies to `format = \"gles2\"`", line: keys[key]!.1)
             }
-            var singleFile = false
-            if let (value, line) = table.keys["single-file"] {
-                guard case .bool(let b) = value else { throw ParseError(message: "\(owner)`single-file` must be `true` or `false`", line: line) }
-                singleFile = b
-            }
+            let singleFile = try bool("single-file")
             var gles2Arguments: [String] = []
-            if let (value, line) = table.keys["uv-top-down"] {
-                guard case .bool(let b) = value else { throw ParseError(message: "\(owner)`uv-top-down` must be `true` or `false`", line: line) }
-                if b { gles2Arguments.append("--uv-top-down") }
-            }
+            if try bool("uv-top-down") { gles2Arguments.append("--uv-top-down") }
             for key in Self.gles2NameKeys {
-                if let name = try string(table.keys, key, in: owner) { gles2Arguments += ["--" + key, name] }
+                if let name = try string(keys, key, in: owner(key)) { gles2Arguments += ["--" + key, name] }
             }
-            if let (value, line) = table.keys["position-matrices"] {
-                guard case .strings(let matrices) = value else { throw ParseError(message: "\(owner)`position-matrices` must be an array of uniform names", line: line) }
+            if let (value, line) = keys["position-matrices"] {
+                guard case .strings(let matrices) = value else { throw ParseError(message: "\(owner("position-matrices"))`position-matrices` must be an array of uniform names", line: line) }
                 for matrix in matrices { gles2Arguments += ["--position-matrix", matrix] }
             }
-            if let (value, line) = table.keys["position-size"] {
-                guard case .int(let n) = value, (2...4).contains(n) else { throw ParseError(message: "\(owner)`position-size` is 2, 3 or 4", line: line) }
+            if let (value, line) = keys["position-size"] {
+                guard case .int(let n) = value, (2...4).contains(n) else { throw ParseError(message: "\(owner("position-size"))`position-size` is 2, 3 or 4", line: line) }
                 gles2Arguments += ["--position-size", String(n)]
             }
-            if let (value, line) = table.keys["attributes"] {
-                guard case .strings(let attributes) = value else { throw ParseError(message: "\(owner)`attributes` must be an array of `\"name:kind\"`", line: line) }
+            if let (value, line) = keys["attributes"] {
+                guard case .strings(let attributes) = value else { throw ParseError(message: "\(owner("attributes"))`attributes` must be an array of `\"name:kind\"`", line: line) }
                 for attribute in attributes {
                     let parts = attribute.split(separator: ":")
                     guard parts.count == 2, ["float", "float2", "float3", "float4"].contains(String(parts[1])) else {
-                        throw ParseError(message: "\(owner)attribute `\(attribute)` must be `\"name:kind\"`, kind one of float, float2, float3, float4", line: line)
+                        throw ParseError(message: "\(owner("attributes"))attribute `\(attribute)` must be `\"name:kind\"`, kind one of float, float2, float3, float4", line: line)
                     }
                     gles2Arguments += ["--attribute", attribute]
                 }
             }
             let defaultOutput = format == "spirv" ? "\(table.name).spv" : singleFile ? "\(table.name).glsl" : table.name
-            let output = try string(table.keys, "output", in: owner) ?? defaultOutput
+            let output = try string(keys, "output", in: owner()) ?? defaultOutput
             sections.append(Section(name: table.name, source: source, output: output, target: target, content: content || contentIsTopDown, arguments: arguments, optimize: optimize, contentIsTopDown: contentIsTopDown, format: format, texturesAreTopDown: texturesAreTopDown, singleFile: singleFile, gles2Arguments: gles2Arguments))
         }
         guard !sections.isEmpty else {
