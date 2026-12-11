@@ -104,6 +104,56 @@ struct ConfigTests {
         #expect(!config.compilerArguments(for: config.sections[1], root: root, output: URL(fileURLWithPath: "/out/plain.spv")).contains("--textures-top-down"))
     }
 
+    @Test("[globals]: every section starts from it; a section's own keys replace it")
+    func globals() throws {
+        let config = try PyShaderConfig(parsing: """
+            [blur]
+            source = "blur.py"
+            content = true
+            content-sampler = "texture0"
+
+            [globals]
+            format = "gles2"
+            single-file = true
+            target = "compute"
+            uv-varying = "tex_coord0"
+            position-matrices = ["projection_mat", "modelview_mat"]
+            arguments = ["t:float"]
+
+            [toggle]
+            source = "toggle.py"
+            uv-top-down = true
+            position-matrices = []
+            arguments = ["tint:float4"]
+
+            [vk]
+            source = "vk.py"
+            format = "spirv"
+            optimize = ["-O"]
+            """)
+        #expect(config.sections.map(\.name) == ["blur", "toggle", "vk"])
+        #expect(config.sections.map(\.outputs) == [["blur.glsl"], ["toggle.glsl"], ["vk.spv"]])
+        let root = URL(fileURLWithPath: "/pkg")
+        func arguments(_ i: Int) -> [String] {
+            config.compilerArguments(for: config.sections[i], root: root, output: URL(fileURLWithPath: "/out/x"))
+        }
+        #expect(arguments(0) == [
+            "/pkg/blur.py", "-o", "/out/x", "--target", "compute", "--content", "--arg", "t:float",
+            "--format", "gles2", "--single-file", "--uv-varying", "tex_coord0", "--content-sampler", "texture0",
+            "--position-matrix", "projection_mat", "--position-matrix", "modelview_mat",
+        ])
+        #expect(arguments(1) == [
+            "/pkg/toggle.py", "-o", "/out/x", "--target", "compute", "--arg", "tint:float4",
+            "--format", "gles2", "--single-file", "--uv-top-down", "--uv-varying", "tex_coord0",
+        ])
+        // The gles2 globals are not a spirv section's.
+        #expect(arguments(2) == ["/pkg/vk.py", "-o", "/out/x", "--target", "compute", "--arg", "t:float", "--optimize", "-O"])
+
+        // `optimize` from globals is left out of a gles2 section.
+        let mixed = try PyShaderConfig(parsing: "[globals]\noptimize = [\"-O\"]\n[es]\nsource = \"es.py\"\nformat = \"gles2\"\n[vk]\nsource = \"vk.py\"\n")
+        #expect(mixed.sections.map(\.optimize) == [[], ["-O"]])
+    }
+
     @Test("mistakes are reported with their line")
     func errors() {
         func expectError(_ text: String, _ needle: String, line: Int, sourceLocation: SourceLocation = #_sourceLocation) {
@@ -139,6 +189,15 @@ struct ConfigTests {
         expectError("[a]\nsource = a.py\n", "expected a string", line: 2)
         expectError("[a.b]\nsource = \"a.py\"\n", "one name", line: 1)
         expectError("[a]\nsource = \"a.py\"\n[b]\nsource = \"b.py\"\noutput = \"a.spv\"\n", "two sections write `a.spv`", line: 1)
+        expectError("[globals]\nformat = \"gles2\"\n", "no sections", line: 1)
+        expectError("[globals]\nsource = \"a.py\"\n[a]\nsource = \"a.py\"\n", "[globals] `source` is set in each shader's own section", line: 2)
+        expectError("[globals]\noutput = \"a.spv\"\n[a]\nsource = \"a.py\"\n", "[globals] `output` is set in each shader's own section", line: 2)
+        expectError("[globals]\nsoruce = \"b.py\"\n[a]\nsource = \"a.py\"\n", "[globals] unknown key `soruce`", line: 2)
+        // A bad value from globals is reported where it is, not in the section using it.
+        expectError("[globals]\ntarget = \"vertex\"\n[a]\nsource = \"a.py\"\n", "[globals] `target` is one of", line: 2)
+        expectError("[globals]\nformat = \"gles2\"\nposition-size = 5\n[a]\nsource = \"a.py\"\n", "[globals] `position-size` is 2, 3 or 4", line: 3)
+        expectError("[globals]\nformat = \"gles2\"\n[a]\nsource = \"a.py\"\noptimize = [\"-O\"]\n", "[a] `optimize` runs spirv-opt", line: 5)
+        expectError("[globals]\ntarget = \"compute\"\n[a]\nsource = \"a.py\"\nuv-varying = \"v\"\n", "[a] `uv-varying` applies to", line: 5)
     }
 
     @Test("inputs: the source's folder and the declared packages of site-packages, editable ones included")

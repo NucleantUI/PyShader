@@ -75,6 +75,27 @@ packages = ["src/myapp"]
 site-packages = ".venv/lib/python3.13/site-packages"
 ```
 
+Settings that several shaders share go once in
+[`[tool.pyshader.globals]`](plugins.md#globals), which every section starts
+from; a key a section sets itself replaces the global one:
+
+```toml
+[tool.pyshader.globals]
+format = "gles2"
+single-file = true
+target = "compute"
+position-matrices = ["projection_mat", "modelview_mat"]
+
+[tool.pyshader.glow]
+source = "src/myapp/shaders/glow.py"
+output = "src/myapp/shaders/glow.glsl"
+
+[tool.pyshader.blur]
+source = "src/myapp/shaders/blur.py"
+output = "src/myapp/shaders/blur.glsl"
+content = true
+```
+
 `optimize` is not available here. It runs spirv-opt, which only `pyshaderc`
 links in. The backend reads `[project]` as written; fields marked `dynamic`
 need another backend.

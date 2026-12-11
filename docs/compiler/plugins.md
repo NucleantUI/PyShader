@@ -50,6 +50,35 @@ apply to it.
 The same table, in a Python project, is read by the
 [Python build backend](build-backend.md).
 
+### `[globals]`
+
+When several shaders share their settings, a `[globals]` table holds them
+once. Every section starts from it, and a key the section sets itself
+replaces the global one:
+
+```toml title="pyshader.toml"
+[globals]
+format = "gles2"
+single-file = true
+target = "compute"
+uv-varying = "tex_coord0"
+arguments = ["t:float"]
+
+[ripple]
+source = "Shaders/ripple.py"
+
+[tint]
+source = "Shaders/tint.py"
+arguments = ["tint:float4"]          # replaces the global arguments: no `t`
+```
+
+`[globals]` takes any section key but `source` and `output`, which are each
+shader's own. A key's whole value is replaced, an array included. A global
+that does not apply to a section's format is left out of it: a section that
+sets `format = "spirv"` does not get the gles2 keys, and a gles2 one does not
+get `optimize`. A mistake in a global is reported at its line in `[globals]`.
+`globals` is not a shader name.
+
 Only the TOML this needs is read: tables, `#` comments, and keys holding
 strings, `true` / `false` or arrays of strings.
 

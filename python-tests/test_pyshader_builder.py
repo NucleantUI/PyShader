@@ -348,6 +348,66 @@ def test_configuration_mistakes():
     )
 
 
+def test_globals_are_what_every_section_starts_from():
+    config = _config.parse({
+        "blur": {"source": "blur.py", "content": True, "content-sampler": "texture0"},
+        "globals": {"format": "gles2", "single-file": True, "target": "compute", "uv-varying": "tex_coord0",
+                    "position-matrices": ["projection_mat", "modelview_mat"], "arguments": ["t:float"]},
+        "toggle": {"source": "toggle.py", "uv-top-down": True, "position-matrices": [], "arguments": ["tint:float4"]},
+        "vk": {"source": "vk.py", "format": "spirv"},
+    }, "x")
+    assert [s.name for s in config.sections] == ["blur", "toggle", "vk"]
+    assert [s.outputs() for s in config.sections] == [("blur.glsl",), ("toggle.glsl",), ("vk.spv",)]
+    assert [s.options() for s in config.sections] == [
+        "target=compute format=gles2 content=1 arg=t:float single-file=1 uv-varying=tex_coord0 "
+        "content-sampler=texture0 position-matrix=projection_mat position-matrix=modelview_mat file=blur.py",
+        "target=compute format=gles2 arg=tint:float4 single-file=1 uv-top-down=1 uv-varying=tex_coord0 file=toggle.py",
+        # The gles2 globals are not a spirv section's.
+        "target=compute format=spirv arg=t:float file=vk.py",
+    ]
+    # `optimize` from globals is left out of a gles2 section.
+    config = _config.parse({"globals": {"optimize": ["-O"]}, "es": {"source": "es.py", "format": "gles2"}}, "x")
+    assert config.sections[0].options() == "target=fragment format=gles2 file=es.py"
+
+
+def test_globals_mistakes():
+    def error(table: dict) -> str:
+        with pytest.raises(_config.ConfigError) as raised:
+            _config.parse(table, "pyshader.toml")
+        return str(raised.value)
+
+    a = {"a": {"source": "a.py"}}
+    assert "no sections" in error({"globals": {"format": "gles2"}})
+    assert "`globals` must be a table" in error({"globals": "gles2", **a})
+    assert "[globals] `source` is set in each shader's own section" in error({"globals": {"source": "a.py"}, **a})
+    assert "[globals] `output` is set in each shader's own section" in error({"globals": {"output": "a.spv"}, **a})
+    assert "[globals] unknown key `soruce`" in error({"globals": {"soruce": "b.py"}, **a})
+    # A bad value from globals is reported where it is, not in the section using it.
+    assert "[globals] `target` is one of" in error({"globals": {"target": "vertex"}, **a})
+    assert "[globals] `uv-varying` must be a GLSL name" in error({"globals": {"format": "gles2", "uv-varying": "two words"}, **a})
+    assert "[globals] `optimize` runs spirv-opt" in error({"globals": {"optimize": ["-O"]}, **a})
+    assert "[a] `uv-varying` applies to" in error({"globals": {"target": "compute"}, "a": {"source": "a.py", "uv-varying": "v"}})
+
+
+def test_globals_in_pyproject(tmp_path, monkeypatch):
+    shaders = """\
+[tool.pyshader.globals]
+target = "compute"
+format = "gles2"
+single-file = true
+uv-varying = "tex_coord0"
+
+[tool.pyshader.glow]
+source = "src/glow_app/shaders/glow.py"
+output = "src/glow_app/shaders/glow.glsl"
+"""
+    root = make_project(tmp_path / "p", shaders)
+    monkeypatch.chdir(root)
+    with zipfile.ZipFile(tmp_path / backend.build_wheel(str(tmp_path))) as wheel:
+        glsl = wheel.read("glow_app/shaders/glow.glsl").decode()
+    assert "gl_FragColor = py_main(tex_coord0, time);" in glsl
+
+
 def test_both_configurations_at_once_is_an_error(tmp_path):
     (tmp_path / "pyshader.toml").write_text('[a]\nsource = "a.py"\n')
     with pytest.raises(_config.ConfigError, match="keep one"):

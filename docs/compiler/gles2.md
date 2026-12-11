@@ -78,7 +78,8 @@ void main(void) {
 The names the stages declare, how the generated vertex stage places its
 quad, and how the stages are written out are options, so the stages link
 into whatever program the app has. Each is a key in a `pyshader.toml`
-section or `[tool.pyshader]`, a `pyshaderc` flag of the same name, and a
+section or `[tool.pyshader]`, or once for all of them in
+[`[globals]`](plugins.md#globals), a `pyshaderc` flag of the same name, and a
 property of `GLES2Options` in Swift:
 
 | key | `pyshaderc` | default | |

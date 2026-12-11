@@ -1,11 +1,16 @@
 """Which shaders a project compiles: ``pyshader.toml``, or ``[tool.pyshader]``.
 
 Both hold what the SwiftPM plugins read from ``pyshader.toml``: an optional
-``site-packages`` for every section, and one table per shader::
+``site-packages`` for every section, an optional ``globals`` table, and one
+table per shader::
 
     [tool.pyshader]
     site-packages = ".venv/lib/python3.13/site-packages"   # optional
     packages = ["src/myapp"]                                # optional, the wheel's packages
+
+    [tool.pyshader.globals]                    # optional: what every section starts from
+    format = "gles2"
+    single-file = true
 
     [tool.pyshader.clouds]
     source = "src/myapp/shaders/clouds.py"
@@ -20,6 +25,11 @@ Both hold what the SwiftPM plugins read from ``pyshader.toml``: an optional
     content = true                             # or content-top-down = true
     textures-top-down = true                   # the `Texture` parameters top-down; y-up by default
     arguments = ["gain:float", "tint:float4"]
+
+``globals`` takes any section key but ``source`` and ``output``. A section's
+own key replaces the global one, an array included. A global that does not
+apply to a section's format (a gles2 key for spirv, ``optimize`` for gles2)
+is left out of that section.
 
 Paths are relative to the project's root.
 """
@@ -42,6 +52,10 @@ GLES2_NAME_KEYS = (
 GLES2_KEYS = GLES2_NAME_KEYS + ("position-matrices", "single-file", "uv-top-down", "position-size", "attributes")
 ATTRIBUTE_KINDS = ("float", "float2", "float3", "float4")
 SECTION_KEYS = ("source", "output", "target", "content", "content-top-down", "textures-top-down", "arguments", "optimize", "format") + GLES2_KEYS
+#: The table every section starts from; not a shader.
+GLOBALS = "globals"
+#: The keys only a shader's own section sets.
+SHADER_KEYS = ("source", "output")
 
 
 class ConfigError(Exception):
@@ -124,11 +138,22 @@ def parse(table: dict, origin: str) -> Config:
     def fail(message: str) -> ConfigError:
         return ConfigError(f"{origin}: {message}")
 
+    defaults = table.get(GLOBALS, {})
+    if not isinstance(defaults, dict):
+        raise fail(f"`{GLOBALS}` must be a table, [{GLOBALS}], holding what every section starts from")
+    for key in defaults:
+        if key in SHADER_KEYS:
+            raise fail(f"[{GLOBALS}] `{key}` is set in each shader's own section")
+        if key not in SECTION_KEYS:
+            raise fail(f"[{GLOBALS}] unknown key `{key}`")
+
     site_packages = None
     packages = None
     sections: list[Section] = []
     for key, value in table.items():
-        if key == "site-packages":
+        if key == GLOBALS:
+            continue
+        elif key == "site-packages":
             if not isinstance(value, str):
                 raise fail("`site-packages` must be a string")
             site_packages = value
@@ -137,7 +162,7 @@ def parse(table: dict, origin: str) -> Config:
                 raise fail("`packages` must be an array of package folders, like [\"src/myapp\"]")
             packages = tuple(value)
         elif isinstance(value, dict):
-            sections.append(_section(key, value, fail))
+            sections.append(_section(key, value, defaults, fail))
         else:
             raise fail(f"unknown key `{key}`; outside a section only `site-packages` and `packages` are set")
     if not sections:
@@ -149,50 +174,58 @@ def parse(table: dict, origin: str) -> Config:
     return Config(origin=origin, sections=tuple(sections), site_packages=site_packages, packages=packages)
 
 
-def _section(name: str, table: dict, fail) -> Section:
-    owner = f"[{name}] "
-    for key in table:
+def _section(name: str, own: dict, defaults: dict, fail) -> Section:
+    for key in own:
         if key not in SECTION_KEYS:
-            raise fail(f"{owner}unknown key `{key}`")
+            raise fail(f"[{name}] unknown key `{key}`")
+    table = {**defaults, **own}
+
+    def owner(key: str | None = None) -> str:
+        """The table a key's value comes from, for messages: the section, or ``globals``."""
+        return f"[{GLOBALS}] " if key is not None and key not in own else f"[{name}] "
 
     def string(key: str, default: str | None = None) -> str | None:
         value = table.get(key, default)
         if value is not None and not isinstance(value, str):
-            raise fail(f"{owner}`{key}` must be a string")
+            raise fail(f"{owner(key)}`{key}` must be a string")
         return value
 
     def boolean(key: str) -> bool:
         value = table.get(key, False)
         if not isinstance(value, bool):
-            raise fail(f"{owner}`{key}` must be `true` or `false`")
+            raise fail(f"{owner(key)}`{key}` must be `true` or `false`")
         return value
 
     source = string("source")
     if source is None:
-        raise fail(f'{owner}needs `source = "path/to/shader.py"`')
+        raise fail(f'{owner()}needs `source = "path/to/shader.py"`')
     target = string("target") or "fragment"
     if target not in TARGETS:
-        raise fail(f"{owner}`target` is one of {', '.join(TARGETS)}, not `{target}`")
+        raise fail(f"{owner('target')}`target` is one of {', '.join(TARGETS)}, not `{target}`")
     format = string("format") or "spirv"
     if format not in FORMATS:
-        raise fail(f"{owner}`format` is one of {', '.join(FORMATS)}, not `{format}`")
+        raise fail(f"{owner('format')}`format` is one of {', '.join(FORMATS)}, not `{format}`")
+    # A global that does not apply to this section's format is not this section's.
+    for key in GLES2_KEYS if format != "gles2" else ("optimize",):
+        if key not in own:
+            table.pop(key, None)
     arguments = table.get("arguments", [])
     if not isinstance(arguments, list) or not all(isinstance(a, str) for a in arguments):
-        raise fail(f'{owner}`arguments` must be an array of `"name:kind"`')
+        raise fail(f'{owner("arguments")}`arguments` must be an array of `"name:kind"`')
     for argument in arguments:
         parts = argument.split(":")
         if len(parts) != 2 or parts[1] not in ARGUMENT_KINDS:
-            raise fail(f"{owner}argument `{argument}` must be `\"name:kind\"`, kind one of {', '.join(ARGUMENT_KINDS)}")
+            raise fail(f"{owner('arguments')}argument `{argument}` must be `\"name:kind\"`, kind one of {', '.join(ARGUMENT_KINDS)}")
     if table.get("optimize"):
         raise fail(
-            f"{owner}`optimize` runs spirv-opt, which the build backend does not have; "
+            f"{owner('optimize')}`optimize` runs spirv-opt, which the build backend does not have; "
             "compile with pyshaderc or the SwiftPM plugins to optimize"
         )
     content_top_down = boolean("content-top-down")
     if format != "gles2":
         for key in GLES2_KEYS:
             if key in table:
-                raise fail(f'{owner}`{key}` applies to `format = "gles2"`')
+                raise fail(f'{owner(key)}`{key}` applies to `format = "gles2"`')
     gles2_options: list[str] = []
     if boolean("uv-top-down"):
         gles2_options.append("uv-top-down=1")
@@ -200,24 +233,24 @@ def _section(name: str, table: dict, fail) -> Section:
         value = string(key)
         if value is not None:
             if not value or any(c.isspace() or c == "=" for c in value):
-                raise fail(f"{owner}`{key}` must be a GLSL name, not `{value}`")
+                raise fail(f"{owner(key)}`{key}` must be a GLSL name, not `{value}`")
             gles2_options.append(f"{key}={value}")
     matrices = table.get("position-matrices", [])
     if not isinstance(matrices, list) or not all(isinstance(m, str) and m and not any(c.isspace() or c == "=" for c in m) for m in matrices):
-        raise fail(f"{owner}`position-matrices` must be an array of uniform names")
+        raise fail(f"{owner('position-matrices')}`position-matrices` must be an array of uniform names")
     gles2_options += [f"position-matrix={m}" for m in matrices]
     if "position-size" in table:
         size = table["position-size"]
         if isinstance(size, bool) or size not in (2, 3, 4):
-            raise fail(f"{owner}`position-size` is 2, 3 or 4")
+            raise fail(f"{owner('position-size')}`position-size` is 2, 3 or 4")
         gles2_options.append(f"position-size={size}")
     attributes = table.get("attributes", [])
     if not isinstance(attributes, list) or not all(isinstance(a, str) for a in attributes):
-        raise fail(f'{owner}`attributes` must be an array of `"name:kind"`')
+        raise fail(f'{owner("attributes")}`attributes` must be an array of `"name:kind"`')
     for attribute in attributes:
         parts = attribute.split(":")
         if len(parts) != 2 or parts[1] not in ATTRIBUTE_KINDS or not parts[0] or any(c.isspace() or c == "=" for c in parts[0]):
-            raise fail(f"{owner}attribute `{attribute}` must be `\"name:kind\"`, kind one of {', '.join(ATTRIBUTE_KINDS)}")
+            raise fail(f"{owner('attributes')}attribute `{attribute}` must be `\"name:kind\"`, kind one of {', '.join(ATTRIBUTE_KINDS)}")
         gles2_options.append(f"attribute={attribute}")
     single_file = boolean("single-file")
     default_output = f"{name}.spv" if format == "spirv" else f"{name}.glsl" if single_file else name
